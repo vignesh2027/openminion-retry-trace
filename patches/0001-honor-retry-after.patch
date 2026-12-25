@@ -1,0 +1,546 @@
+From 3ffb3b3ce9f31d5e0a34c4ec2b1b492b53c1092b Mon Sep 17 00:00:00 2001
+From: vignesh2027 <207180873+vignesh2027@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 14:48:21 +0530
+Subject: [PATCH] fix(llm): honor Retry-After in provider retries (Refs #717)
+
+A 429 with Retry-After was retried after the fixed 0.3s and 0.6s backoff,
+so a per-minute limit used up the attempt budget in under a second.
+
+The retry loop now waits for the larger of the backoff step and the hint,
+read as seconds or an HTTP date. If the wait cannot fit the remaining turn
+time the error is returned at once instead of retrying early, and the wait
+checks for cancellation every 50ms.
+---
+ src/openminion/modules/llm/runtime/flow.py    |  71 +++-
+ src/openminion/modules/runtime/sync.py        |  16 +-
+ tests/llm/test_provider_retry_after.py        | 338 ++++++++++++++++++
+ .../test_reliability_properties.py            |   8 +-
+ 4 files changed, 414 insertions(+), 19 deletions(-)
+ create mode 100644 tests/llm/test_provider_retry_after.py
+
+diff --git a/src/openminion/modules/llm/runtime/flow.py b/src/openminion/modules/llm/runtime/flow.py
+index 86758675..b7608b2d 100644
+--- a/src/openminion/modules/llm/runtime/flow.py
++++ b/src/openminion/modules/llm/runtime/flow.py
+@@ -4,11 +4,17 @@ import json
+ import logging
+ import time
+ from dataclasses import dataclass
++from datetime import datetime, timezone
++from email.utils import parsedate_to_datetime
+ from typing import Any, Dict, Iterable, List, Optional, Tuple
+ 
+ from pydantic import ValidationError
+ 
+-from openminion.modules.runtime.sync import raise_if_cancelled
++from openminion.modules.runtime.sync import (
++    raise_if_cancelled,
++    remaining_turn_timeout,
++    sleep_within_turn,
++)
+ from openminion.modules.telemetry.trace.phase_timing import (
+     active_chat_phase,
+     record_active_chat_provider_attempt,
+@@ -270,6 +276,43 @@ def _retry_config(client: Any, overrides: Dict[str, Any]) -> Tuple[int, int]:
+     return max(0, max_retries), max(0, backoff_ms)
+ 
+ 
++def _retry_after_seconds(value: str, *, now: datetime) -> float:
++    if not value:
++        return 0.0
++    if value.isascii() and value.isdigit():
++        return float(value)
++    try:
++        retry_at = parsedate_to_datetime(value)
++    except (TypeError, ValueError):
++        return 0.0
++    if retry_at.tzinfo is None:
++        retry_at = retry_at.replace(tzinfo=timezone.utc)
++    return max(0.0, (retry_at - now).total_seconds())
++
++
++def _retry_delay(
++    response: LLMResponse,
++    err_code: str,
++    cfg: Dict[str, Any],
++    attempt: int,
++    max_retries: int,
++    backoff_ms: int,
++) -> float | None:
++    if err_code not in RETRYABLE_CODES or attempt >= max_retries:
++        return None
++    details = response.error.details if response.error is not None else {}
++    delay = max(
++        (backoff_ms / 1000.0) * (2**attempt),
++        _retry_after_seconds(
++            str(details.get("retry_after") or ""), now=datetime.now(timezone.utc)
++        ),
++    )
++    # Never retry before the provider's hint; when the wait cannot fit, return
++    # the error while the caller can still route or report it.
++    budget = remaining_turn_timeout(float(cfg["timeouts"]["request_timeout_sec"]))
++    return delay if delay < budget else None
++
++
+ def _emit_operation(
+     client: Any,
+     *,
+@@ -672,19 +715,19 @@ def _call_with_retries(
+             error_code=err_code,
+             extra=_extra_with_latency(attempt_extra, response=response),
+         )
+-        if err_code in RETRYABLE_CODES and attempt < max_retries:
+-            client._emit_operation(
+-                request=call_request,
+-                operation="retry",
+-                provider_name=provider_name,
+-                model_name=model_name,
+-                attempt=attempt_number,
+-                error_code=err_code,
+-                extra={**attempt_extra, "attempt_posture": "retry"},
+-            )
+-            time.sleep(max(0.0, (backoff_ms / 1000.0) * (2**attempt)))
+-            continue
+-        return response
++        delay = _retry_delay(response, err_code, cfg, attempt, max_retries, backoff_ms)
++        if delay is None:
++            return response
++        client._emit_operation(
++            request=call_request,
++            operation="retry",
++            provider_name=provider_name,
++            model_name=model_name,
++            attempt=attempt_number,
++            error_code=err_code,
++            extra={**attempt_extra, "attempt_posture": "retry"},
++        )
++        sleep_within_turn(delay)
+ 
+     raise AssertionError("retry loop must execute")
+ 
+diff --git a/src/openminion/modules/runtime/sync.py b/src/openminion/modules/runtime/sync.py
+index c3f88342..95dbcff3 100644
+--- a/src/openminion/modules/runtime/sync.py
++++ b/src/openminion/modules/runtime/sync.py
+@@ -5,11 +5,13 @@ import concurrent.futures
+ from collections.abc import Awaitable, Coroutine
+ from contextvars import ContextVar, copy_context
+ from threading import Event
+-from time import monotonic
++from time import monotonic, sleep
+ from typing import Any, TypeVar
+ 
+ _T = TypeVar("_T")
+ 
++_CANCEL_POLL_S = 0.05
++
+ 
+ _turn_cancellations: ContextVar[tuple[Event, ...]] = ContextVar(
+     "turn_cancellations", default=()
+@@ -39,6 +41,15 @@ def raise_if_cancelled() -> None:
+         raise asyncio.CancelledError("Turn cancelled.")
+ 
+ 
++def sleep_within_turn(seconds: float) -> None:
++    """Wait out a retry delay without outliving the inherited turn."""
++    wake_at = monotonic() + seconds
++    while (remaining := wake_at - monotonic()) > 0:
++        raise_if_cancelled()
++        sleep(min(remaining, _CANCEL_POLL_S))
++    raise_if_cancelled()
++
++
+ async def _await_cancellable(
+     awaitable: Awaitable[_T], cancel_event: Any | None = None
+ ) -> _T:
+@@ -50,7 +61,7 @@ async def _await_cancellable(
+             raise_if_cancelled()
+             if task.done():
+                 return task.result()
+-            await asyncio.wait({task}, timeout=0.05)
++            await asyncio.wait({task}, timeout=_CANCEL_POLL_S)
+     finally:
+         if not task.done():
+             task.cancel()
+@@ -108,4 +119,5 @@ __all__ = [
+     "raise_if_cancelled",
+     "remaining_turn_timeout",
+     "run_async_compat",
++    "sleep_within_turn",
+ ]
+diff --git a/tests/llm/test_provider_retry_after.py b/tests/llm/test_provider_retry_after.py
+new file mode 100644
+index 00000000..61c89a2c
+--- /dev/null
++++ b/tests/llm/test_provider_retry_after.py
+@@ -0,0 +1,338 @@
++"""Provider retries honor Retry-After within the turn's remaining time."""
++
++from __future__ import annotations
++
++import asyncio
++import io
++import json
++from contextvars import copy_context
++from datetime import datetime, timedelta, timezone
++from email.utils import format_datetime
++from threading import Event
++from typing import Any
++from unittest.mock import patch
++from urllib.error import HTTPError
++
++import pytest
++
++from openminion.modules.llm import LLMCTL
++from openminion.modules.llm.providers.transport.http import http_json_post
++from openminion.modules.llm.runtime import flow as llm_flow
++from openminion.modules.llm.schemas import LLMRequest, LLMResponse, Message, UsageInfo
++from openminion.modules.runtime import sync
++
++_URL = "https://provider.test/v1/chat/completions"
++_NOW = datetime(2026, 11, 13, 12, 0, 0, tzinfo=timezone.utc)
++
++
++class _FakeClock:
++    def __init__(self) -> None:
++        self.now = 1000.0
++        self.slept: list[float] = []
++        self.on_sleep: Any = None
++
++    def monotonic(self) -> float:
++        return self.now
++
++    def sleep(self, seconds: float) -> None:
++        self.slept.append(seconds)
++        self.now += seconds
++        if self.on_sleep is not None:
++            self.on_sleep()
++
++
++@pytest.fixture
++def clock(monkeypatch: pytest.MonkeyPatch) -> _FakeClock:
++    fake = _FakeClock()
++    monkeypatch.setattr(sync, "monotonic", fake.monotonic)
++    monkeypatch.setattr(sync, "sleep", fake.sleep)
++    return fake
++
++
++def _http_error(status: int, headers: dict[str, str]) -> HTTPError:
++    body = json.dumps({"error": {"message": "slow down", "code": "rate_limit"}})
++    return HTTPError(_URL, status, "error", headers, io.BytesIO(body.encode()))
++
++
++class _Transport:
++    """Answers each POST with the next scripted outcome; None means success."""
++
++    def __init__(self, clock: _FakeClock, outcomes: list[HTTPError | None]) -> None:
++        self._clock = clock
++        self._outcomes = list(outcomes)
++        self.request_times: list[float] = []
++
++    def __call__(self, request: Any, timeout: float) -> Any:
++        self.request_times.append(self._clock.now)
++        outcome = self._outcomes.pop(0)
++        if outcome is not None:
++            raise outcome
++        return _OkResponse()
++
++
++class _OkResponse:
++    status = 200
++    headers: dict[str, str] = {}
++
++    def __enter__(self) -> "_OkResponse":
++        return self
++
++    def __exit__(self, *exc: object) -> None:
++        return None
++
++    def read(self) -> bytes:
++        return json.dumps({"text": "recovered"}).encode()
++
++
++class _HTTPProvider:
++    contract_version = "v1"
++
++    def __init__(self, name: str) -> None:
++        self.name = name
++
++    def complete(self, request: LLMRequest, config: dict[str, Any]) -> LLMResponse:
++        parsed = http_json_post(
++            url=_URL,
++            payload={"model": request.model},
++            headers={},
++            timeout_seconds=60,
++            provider_name=self.name,
++        )
++        return LLMResponse(
++            ok=True,
++            provider=self.name,
++            model=request.model or "m",
++            output_text=parsed["text"],
++            assistant_messages=[Message(role="assistant", content=parsed["text"])],
++            usage=UsageInfo(input_tokens=1, output_tokens=1, total_tokens=2),
++            latency_ms=1,
++        )
++
++    def list_models(self, config: dict[str, Any]) -> list[str]:
++        return ["m"]
++
++    def healthcheck(self, config: dict[str, Any]) -> dict[str, Any]:
++        return {"ok": True}
++
++
++def _runtime(*, max_retries: int = 2, fallback: bool = False) -> LLMCTL:
++    llmctl: dict[str, Any] = {
++        "default_provider": "primary",
++        "default_model": "m",
++        "timeouts": {"request_timeout_sec": 60},
++        "retries": {"max_retries": max_retries, "backoff_ms": 300},
++    }
++    providers: dict[str, Any] = {"primary": {}}
++    if fallback:
++        llmctl["routing_defaults"] = {
++            "primary": {"provider": "primary", "model": "m"},
++            "fallbacks": [{"provider": "backup", "model": "m", "on": ["RATE_LIMITED"]}],
++        }
++        providers["backup"] = {}
++    runtime = LLMCTL.from_config(
++        {
++            "version": 1,
++            "llmctl": llmctl,
++            "providers": providers,
++            "agents": {"default": {}},
++        }
++    )
++    for name in providers:
++        runtime.registry.add(_HTTPProvider(name))
++    return runtime
++
++
++def _call(
++    runtime: LLMCTL,
++    transport: _Transport,
++    *,
++    deadline: float | None = None,
++    cancel: Event | None = None,
++) -> LLMResponse:
++    def run() -> LLMResponse:
++        if deadline is not None:
++            sync._turn_deadline.set(deadline)
++        if cancel is not None:
++            sync._turn_cancellations.set((cancel,))
++        return runtime.client(agent_name="default").call_sync(
++            {"messages": [{"role": "user", "content": "hi"}]}
++        )
++
++    with patch(
++        "openminion.modules.llm.providers.transport.http.urllib_request.urlopen",
++        side_effect=transport,
++    ):
++        return copy_context().run(run)
++
++
++def _gaps(times: list[float]) -> list[float]:
++    return [later - earlier for earlier, later in zip(times, times[1:])]
++
++
++@pytest.mark.parametrize(
++    ("value", "expected"),
++    [
++        ("3", 3.0),
++        ("0", 0.0),
++        (format_datetime(_NOW + timedelta(seconds=30), usegmt=True), 30.0),
++        ("Fri, 13 Nov 2026 12:00:45 -0000", 45.0),
++        (format_datetime(_NOW - timedelta(seconds=30), usegmt=True), 0.0),
++        ("", 0.0),
++        ("soon", 0.0),
++        ("-5", 0.0),
++        ("1.5", 0.0),
++        ("nan", 0.0),
++        ("³", 0.0),
++    ],
++)
++def test_retry_after_seconds_parses_delta_and_http_date(
++    value: str, expected: float
++) -> None:
++    assert llm_flow._retry_after_seconds(value, now=_NOW) == expected
++
++
++def test_numeric_hint_delays_the_retry_until_success(clock: _FakeClock) -> None:
++    transport = _Transport(clock, [_http_error(429, {"Retry-After": "3"}), None])
++
++    response = _call(_runtime(), transport)
++
++    assert response.ok is True
++    assert response.output_text == "recovered"
++    assert _gaps(transport.request_times) == [3.0]
++    assert max(clock.slept) <= sync._CANCEL_POLL_S
++
++
++def test_http_date_hint_delays_the_retry(clock: _FakeClock) -> None:
++    retry_at = datetime.now(timezone.utc) + timedelta(seconds=20)
++    transport = _Transport(
++        clock,
++        [
++            _http_error(429, {"Retry-After": format_datetime(retry_at, usegmt=True)}),
++            None,
++        ],
++    )
++
++    response = _call(_runtime(), transport)
++
++    assert response.ok is True
++    assert 18.0 <= _gaps(transport.request_times)[0] <= 20.0
++
++
++@pytest.mark.parametrize(
++    "headers",
++    [
++        {},
++        {"Retry-After": "soon"},
++        {"Retry-After": "Thu, 01 Jan 2026 00:00:00 GMT"},
++    ],
++    ids=["absent", "malformed", "past"],
++)
++def test_unusable_hint_keeps_exponential_backoff(
++    clock: _FakeClock, headers: dict[str, str]
++) -> None:
++    transport = _Transport(clock, [_http_error(429, headers) for _ in range(3)])
++
++    response = _call(_runtime(), transport)
++
++    assert response.error is not None
++    assert response.error.code == "RATE_LIMITED"
++    assert len(transport.request_times) == 3
++    assert _gaps(transport.request_times) == pytest.approx([0.3, 0.6])
++
++
++def test_hint_keeps_attempt_limit_and_error_facts(clock: _FakeClock) -> None:
++    transport = _Transport(
++        clock, [_http_error(429, {"Retry-After": "2"}) for _ in range(3)]
++    )
++
++    response = _call(_runtime(), transport)
++
++    assert len(transport.request_times) == 3
++    assert _gaps(transport.request_times) == [2.0, 2.0]
++    assert response.error is not None
++    assert response.error.code == "RATE_LIMITED"
++    assert response.error.details["retry_after"] == "2"
++    assert response.error.details["status_code"] == 429
++    assert response.error.details["upstream_message"] == "slow down"
++
++
++def test_non_retryable_error_ignores_hint(clock: _FakeClock) -> None:
++    transport = _Transport(clock, [_http_error(401, {"Retry-After": "3"})])
++
++    response = _call(_runtime(), transport)
++
++    assert response.error is not None
++    assert response.error.code == "AUTH_ERROR"
++    assert len(transport.request_times) == 1
++    assert clock.slept == []
++
++
++def test_zero_retry_budget_ignores_hint(clock: _FakeClock) -> None:
++    transport = _Transport(clock, [_http_error(429, {"Retry-After": "1"})])
++
++    response = _call(_runtime(max_retries=0), transport)
++
++    assert response.error is not None
++    assert response.error.code == "RATE_LIMITED"
++    assert len(transport.request_times) == 1
++    assert clock.slept == []
++
++
++def test_hint_beyond_turn_deadline_returns_without_early_retry(
++    clock: _FakeClock,
++) -> None:
++    transport = _Transport(clock, [_http_error(429, {"Retry-After": "30"})])
++
++    response = _call(_runtime(), transport, deadline=clock.now + 10)
++
++    assert response.error is not None
++    assert response.error.code == "RATE_LIMITED"
++    assert response.error.details["retry_after"] == "30"
++    assert len(transport.request_times) == 1
++    assert clock.slept == []
++
++
++def test_hint_within_turn_deadline_is_waited_out(clock: _FakeClock) -> None:
++    transport = _Transport(clock, [_http_error(429, {"Retry-After": "3"}), None])
++
++    response = _call(_runtime(), transport, deadline=clock.now + 10)
++
++    assert response.ok is True
++    assert _gaps(transport.request_times) == [3.0]
++
++
++def test_hint_beyond_request_timeout_without_deadline_returns(
++    clock: _FakeClock,
++) -> None:
++    transport = _Transport(clock, [_http_error(429, {"Retry-After": "2400"})])
++
++    response = _call(_runtime(), transport)
++
++    assert response.error is not None
++    assert response.error.code == "RATE_LIMITED"
++    assert len(transport.request_times) == 1
++    assert clock.slept == []
++
++
++def test_unfit_hint_still_reaches_configured_fallback(clock: _FakeClock) -> None:
++    transport = _Transport(clock, [_http_error(429, {"Retry-After": "30"}), None])
++
++    response = _call(_runtime(fallback=True), transport, deadline=clock.now + 10)
++
++    assert response.ok is True
++    assert response.provider == "backup"
++    assert len(transport.request_times) == 2
++    assert clock.slept == []
++
++
++def test_cancellation_interrupts_a_long_wait(clock: _FakeClock) -> None:
++    cancel = Event()
++    clock.on_sleep = lambda: len(clock.slept) == 20 and cancel.set()
++    transport = _Transport(clock, [_http_error(429, {"Retry-After": "30"})])
++
++    with pytest.raises(asyncio.CancelledError):
++        _call(_runtime(), transport, cancel=cancel)
++
++    assert len(transport.request_times) == 1
++    assert len(clock.slept) == 20
++    assert sum(clock.slept) < 30
+diff --git a/tests/reliability/test_reliability_properties.py b/tests/reliability/test_reliability_properties.py
+index 3a646645..64aeb742 100644
+--- a/tests/reliability/test_reliability_properties.py
++++ b/tests/reliability/test_reliability_properties.py
+@@ -225,11 +225,13 @@ class TestRetryPolicy:
+             return SimpleNamespace(
+                 ok=False,
+                 latency_ms=1,
+-                error=SimpleNamespace(code=error_code, message="boom"),
++                error=SimpleNamespace(code=error_code, message="boom", details={}),
+             )
+ 
+         monkeypatch.setattr(
+-            llm_flow, "_provider_call_request_and_config", lambda *a, **k: (None, None)
++            llm_flow,
++            "_provider_call_request_and_config",
++            lambda *a, **k: (None, {"timeouts": {"request_timeout_sec": 60}}),
+         )
+         monkeypatch.setattr(llm_flow, "_provider_attempt_extra", lambda **k: {})
+         monkeypatch.setattr(llm_flow, "_complete_provider_attempt", _fake_complete)
+@@ -237,7 +239,7 @@ class TestRetryPolicy:
+             llm_flow, "_record_provider_attempt_result", lambda **k: None
+         )
+         monkeypatch.setattr(llm_flow, "_extra_with_latency", lambda extra, **k: extra)
+-        monkeypatch.setattr(llm_flow.time, "sleep", lambda s: sleeps.append(s))
++        monkeypatch.setattr(llm_flow, "sleep_within_turn", sleeps.append)
+ 
+         response = llm_flow._call_with_retries(
+             _Client(), "openai", "m", SimpleNamespace(), {}
+-- 
+2.53.0
+

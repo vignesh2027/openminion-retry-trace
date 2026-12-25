@@ -1,0 +1,14 @@
+--------------------------------------------------------------
+variant: pypi-0.1.24   (openminion 0.1.24, turn deadline 60s)
+provider: rate limit opens after 1 good call, closed for 2s
+--------------------------------------------------------------
+agent run finished        : yes
+provider calls            : 3  (1 were 429)
+  retry gap               : header said 2s, client waited 2.01s  [ok]
+retries before the header : 0
+tokens in finished chats  : 357  (wasted: 0)
+tool runs                 : 1  (wasted: 0)
+wall time                 : 2.03s
+spans counted locally     : total=7, gen_ai.invoke_agent=1, gen_ai.chat=2, gen_ai.execute_tool=1, llm.attempt=3, llm.attempt with status 429=1, spans marked error=1
+sentry                    : captured offline
+--------------------------------------------------------------

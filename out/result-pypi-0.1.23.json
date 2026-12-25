@@ -1,0 +1,37 @@
+{
+  "variant": "pypi-0.1.23",
+  "openminion": "0.1.23",
+  "turn_timeout_s": 60.0,
+  "run_ok": false,
+  "error": "chat step 2 failed after 3 http attempts: RATE_LIMITED openai rate limited: Rate limit reached. Slow down.",
+  "provider_calls": 4,
+  "rate_limited_429": 3,
+  "retries_before_retry_after_elapsed": 2,
+  "retry_gaps": [
+    {
+      "hint_s": 2,
+      "waited_s": 0.32,
+      "early": true
+    },
+    {
+      "hint_s": 2,
+      "waited_s": 0.61,
+      "early": true
+    }
+  ],
+  "tokens_in_finished_chats": 138,
+  "tokens_wasted": 138,
+  "tool_runs": 1,
+  "tool_runs_wasted": 1,
+  "wall_s": 0.99,
+  "spans": {
+    "total": 8,
+    "gen_ai.invoke_agent": 1,
+    "gen_ai.chat": 2,
+    "gen_ai.execute_tool": 1,
+    "llm.attempt": 4,
+    "llm.attempt with status 429": 3,
+    "spans marked error": 5
+  },
+  "sentry": "sent to your DSN"
+}

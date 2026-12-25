@@ -1,0 +1,42 @@
+{
+  "variant": "pypi-0.1.23",
+  "openminion": "0.1.23",
+  "provider": "groq",
+  "model": "openai/gpt-oss-20b",
+  "turn_timeout_s": 60.0,
+  "run_ok": false,
+  "answer": "",
+  "error": "chat step 2 failed after 3 http attempts: RATE_LIMITED openai rate limited: Rate limit reached for model `openai/gpt-oss-20b` in organization `org_[redacted]` ",
+  "agent_http_attempts": 4,
+  "rate_limited_429": 3,
+  "retries_before_retry_after_elapsed": 2,
+  "retry_gaps": [
+    {
+      "hint_s": 31.0,
+      "waited_s": 0.71,
+      "early": true
+    },
+    {
+      "hint_s": 31.0,
+      "waited_s": 0.79,
+      "early": true
+    },
+    {
+      "hint_s": 30.0,
+      "waited_s": null,
+      "early": null,
+      "note": "last attempt, client gave up"
+    }
+  ],
+  "agent_tokens_in_finished_chats": 294,
+  "agent_tokens_wasted": 294,
+  "tool_runs": 1,
+  "digest_job": {
+    "ok": true,
+    "tokens": 7560,
+    "remaining_before": 7760,
+    "remaining_after": "217"
+  },
+  "wall_s": 3.18,
+  "sentry": "captured offline"
+}

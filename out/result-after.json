@@ -1,0 +1,32 @@
+{
+  "variant": "after",
+  "openminion": "source tree",
+  "turn_timeout_s": 60.0,
+  "run_ok": true,
+  "error": "",
+  "provider_calls": 3,
+  "rate_limited_429": 1,
+  "retries_before_retry_after_elapsed": 0,
+  "retry_gaps": [
+    {
+      "hint_s": 2,
+      "waited_s": 2.01,
+      "early": false
+    }
+  ],
+  "tokens_in_finished_chats": 357,
+  "tokens_wasted": 0,
+  "tool_runs": 1,
+  "tool_runs_wasted": 0,
+  "wall_s": 2.03,
+  "spans": {
+    "total": 7,
+    "gen_ai.invoke_agent": 1,
+    "gen_ai.chat": 2,
+    "gen_ai.execute_tool": 1,
+    "llm.attempt": 3,
+    "llm.attempt with status 429": 1,
+    "spans marked error": 1
+  },
+  "sentry": "captured offline"
+}

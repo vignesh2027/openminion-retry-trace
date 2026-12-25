@@ -1,0 +1,32 @@
+{
+  "variant": "pypi-0.1.24",
+  "openminion": "0.1.24",
+  "provider": "groq",
+  "model": "openai/gpt-oss-20b",
+  "turn_timeout_s": 60.0,
+  "run_ok": true,
+  "answer": "**Chennai \u2013 Current conditions (approx.):**\n\n- Temperature: **\u2248\u202f31\u202f\u00b0C**\n- Humidity: **High** (around 70\u201390\u202f%)\n- Wind: 10\u201320\u202fkm/h\n- Light rain showers possible (rain ~\u202f0\u20132\u202fmm).\n- UV index: 0\u20131 (low).",
+  "error": "",
+  "agent_http_attempts": 3,
+  "rate_limited_429": 1,
+  "retries_before_retry_after_elapsed": 0,
+  "retry_gaps": [
+    {
+      "hint_s": 27.0,
+      "waited_s": 27.01,
+      "start_to_start_s": 27.12,
+      "early": false
+    }
+  ],
+  "agent_tokens_in_finished_chats": 4802,
+  "agent_tokens_wasted": 0,
+  "tool_runs": 1,
+  "digest_job": {
+    "ok": true,
+    "tokens": 14344,
+    "remaining_before": 7629,
+    "remaining_after": "370"
+  },
+  "wall_s": 29.52,
+  "sentry": "sent to your DSN"
+}

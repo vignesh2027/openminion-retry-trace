@@ -1,0 +1,15 @@
+--------------------------------------------------------------
+variant: pypi-0.1.23   (openminion 0.1.23, turn deadline 60s)
+provider: rate limit opens after 1 good call, closed for 2s
+--------------------------------------------------------------
+agent run finished        : NO  chat step 2 failed after 3 http attempts: RATE_LIMITED openai rate limited: Rate limit reached. Slow down.
+provider calls            : 4  (3 were 429)
+  retry gap               : header said 2s, client waited 0.31s  [EARLY]
+  retry gap               : header said 2s, client waited 0.61s  [EARLY]
+retries before the header : 2
+tokens in finished chats  : 138  (wasted: 138)
+tool runs                 : 1  (wasted: 1)
+wall time                 : 0.98s
+spans counted locally     : total=8, gen_ai.invoke_agent=1, gen_ai.chat=2, gen_ai.execute_tool=1, llm.attempt=4, llm.attempt with status 429=3, spans marked error=5
+sentry                    : captured offline
+--------------------------------------------------------------

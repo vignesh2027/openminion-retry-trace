@@ -1,0 +1,13 @@
+.venv/
+.work/
+__pycache__/
+.DS_Store
+.env
+out/before/
+out/after/
+out/mine/
+out/nodeadline/
+POST.md
+POST-META.txt
+SCREENSHOTS.md
+POST-dev.md
